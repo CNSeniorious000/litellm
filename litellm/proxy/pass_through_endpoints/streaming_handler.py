@@ -2,7 +2,7 @@ import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 import httpx
 from pydantic import TypeAdapter
@@ -86,6 +86,16 @@ def _custom_llm_provider_of(litellm_logging_obj: LiteLLMLoggingObj) -> str | Non
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
 
 
+def _interactions_provider(
+    url_route: str, litellm_logging_obj: LiteLLMLoggingObj
+) -> Literal["vertex_ai", "gemini"] | None:
+    if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
+        return None
+    if _custom_llm_provider_of(litellm_logging_obj) == "gemini":
+        return "gemini"
+    return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
+
+
 class PassThroughStreamingHandler:
     @staticmethod
     def _stamp_first_chunk_if_needed(litellm_logging_obj: LiteLLMLoggingObj) -> None:
@@ -149,7 +159,10 @@ class PassThroughStreamingHandler:
     ) -> None:
         if endpoint_type == EndpointType.ANTHROPIC:
             AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
-                litellm_logging_obj=litellm_logging_obj, request_body=request_body, all_chunks=raw_bytes
+                litellm_logging_obj=litellm_logging_obj,
+                request_body=request_body,
+                all_chunks=raw_bytes,
+                url_route=stream_context.url_route if stream_context is not None else None,
             )
             return
         if stream_context is None or not raw_bytes:
@@ -259,7 +272,7 @@ class PassThroughStreamingHandler:
                 # ``cost_injection_active`` already requires ``model_name`` to
                 # be truthy; pin to a typed local so mypy narrows ``Optional[str]``
                 # -> ``str`` for the per-chunk call site.
-                from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+                from litellm.litellm_core_utils.stream_cost_injection import process_chunk_with_cost_injection
 
                 assert model_name is not None
                 resolved_model_name: Final[str] = model_name
@@ -269,7 +282,7 @@ class PassThroughStreamingHandler:
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
                     if complete_frames:
-                        yield ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+                        yield process_chunk_with_cost_injection(
                             complete_frames, resolved_model_name, litellm_logging_obj, request_headers=request_headers
                         )
                 if pending:
@@ -448,6 +461,8 @@ class PassThroughStreamingHandler:
         - Vertex AI
         - OpenAI
         """
+        if not litellm_logging_obj.claim_stream_success():
+            return
         from litellm.llms.anthropic.messages.native.streaming_iterator import (
             is_message_stop_chunk,  # pyright: ignore[reportPrivateUsage]  # both native stream paths share terminal-event detection
             is_provider_error_chunk,  # pyright: ignore[reportPrivateUsage]  # provider errors must not become cache evidence
@@ -690,6 +705,25 @@ class PassThroughStreamingHandler:
             )
             standard_logging_response_object = openai_passthrough_logging_handler_result["result"]
             kwargs = openai_passthrough_logging_handler_result["kwargs"]
+
+        elif (interactions_provider := _interactions_provider(url_route, litellm_logging_obj)) is not None:
+            interactions_logging_result: Final = (
+                VertexPassthroughLoggingHandler.interactions_stream_passthrough_handler(
+                    all_chunks=all_chunks,
+                    request_body=request_body,
+                    logging_obj=litellm_logging_obj,
+                    start_time=start_time,
+                    end_time=end_time,
+                    custom_llm_provider=interactions_provider,
+                    url_route=url_route,
+                )
+            )
+            standard_logging_response_object = (  # rebind-ok: branch bind in shared if/elif dispatch
+                interactions_logging_result[0]
+            )
+            kwargs = (  # rebind-ok: branch bind in shared if/elif dispatch
+                interactions_logging_result[1]
+            )
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(
